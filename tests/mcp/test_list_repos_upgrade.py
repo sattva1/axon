@@ -11,14 +11,22 @@ reachability, keeping them as lightweight as possible.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from axon.core.drift import DriftCache
+from axon.core.drift import DriftCache, DriftLevel, DriftReport
 from axon.core.repos import RegistryEntry, RepoResolver
 from axon.core.storage.kuzu_backend import KuzuBackend
+from axon.core.watcher_state import (
+    WATCHER_STATE_SCHEMA_VERSION,
+    WATCHER_STATE_STALE_SECONDS,
+    WatcherStateSnapshot,
+    watcher_state_path,
+    write_watcher_state,
+)
 from axon.mcp.tools import handle_list_repos
 
 # ---------------------------------------------------------------------------
@@ -166,3 +174,196 @@ class TestListReposReachability:
             resolver=resolver, drift_cache=drift_cache, local_slug='local-repo'
         )
         assert 'Reachable: no' in result
+
+
+# ---------------------------------------------------------------------------
+# Watcher status rendering tests
+# ---------------------------------------------------------------------------
+
+# Helper to build a fake DriftReport with controlled watcher_alive.
+
+
+def _make_drift_report(watcher_alive: bool) -> DriftReport:
+    """Build a minimal DriftReport with watcher_alive set.
+
+    Args:
+        watcher_alive: The watcher_alive flag for the report.
+
+    Returns:
+        A DriftReport instance with sensible defaults.
+    """
+    return DriftReport(
+        level=DriftLevel.FRESH,
+        reason='test',
+        last_indexed_at='2024-01-01T00:00:00',
+        head_sha=None,
+        head_sha_at_index=None,
+        files_changed_estimate=None,
+        files_indexed_estimate=None,
+        watcher_alive=watcher_alive,
+        tier_used=None,
+    )
+
+
+def _make_watcher_snapshot(
+    tmp_path: Path,
+    *,
+    depth: int = 0,
+    recent_throughput_fps=None,
+    catching_up=None,
+    written_at_offset: float = 0.0,
+) -> None:
+    """Write a watcher_state.json into tmp_path/.axon/ with given fields.
+
+    Args:
+        tmp_path: Repo root to write the snapshot for.
+        depth: Queue depth to record.
+        recent_throughput_fps: Throughput in files per second.
+        catching_up: Whether the watcher is catching up.
+        written_at_offset: Seconds subtracted from time.time() for written_at.
+    """
+    snapshot = WatcherStateSnapshot(
+        schema_version=WATCHER_STATE_SCHEMA_VERSION,
+        written_at=time.time() - written_at_offset,
+        depth=depth,
+        oldest_age_s=None,
+        seconds_since_last_flush=None,
+        seconds_since_last_push=None,
+        recent_throughput_fps=recent_throughput_fps,
+        recent_arrival_fps=None,
+        trend='idle' if depth == 0 else 'growing',
+        catching_up=catching_up,
+    )
+    write_watcher_state(tmp_path, snapshot)
+
+
+class TestWatcherStatusRendering:
+    """handle_list_repos Watcher: field rendering for all status branches."""
+
+    def test_dead_when_no_host_json(self, two_repo_setup: tuple) -> None:
+        """'Watcher: dead' appears when the DriftCache reports watcher_alive=False."""
+        _, local_repo, _, resolver, _ = two_repo_setup
+        dead_report = _make_drift_report(watcher_alive=False)
+        drift_cache = DriftCache()
+
+        with patch.object(
+            drift_cache, 'get_or_probe', return_value=dead_report
+        ):
+            result = handle_list_repos(
+                resolver=resolver,
+                drift_cache=drift_cache,
+                local_slug='local-repo',
+            )
+
+        assert 'Watcher: dead' in result
+
+    def test_alive_no_state_when_no_snapshot(
+        self, two_repo_setup: tuple
+    ) -> None:
+        """'Watcher: alive (no-state)' when alive but no watcher_state.json."""
+        _, local_repo, _, resolver, _ = two_repo_setup
+        alive_report = _make_drift_report(watcher_alive=True)
+        drift_cache = DriftCache()
+        # Ensure no watcher_state.json exists (it shouldn't in a fresh tmp_path).
+        watcher_state_path(local_repo).unlink(missing_ok=True)
+
+        with patch.object(
+            drift_cache, 'get_or_probe', return_value=alive_report
+        ):
+            result = handle_list_repos(
+                resolver=resolver,
+                drift_cache=drift_cache,
+                local_slug='local-repo',
+            )
+
+        assert 'Watcher: alive (no-state)' in result
+
+    def test_alive_stale_state_when_old_snapshot(
+        self, two_repo_setup: tuple
+    ) -> None:
+        """'Watcher: alive (stale-state)' when snapshot older than stale threshold."""
+        _, local_repo, _, resolver, _ = two_repo_setup
+        alive_report = _make_drift_report(watcher_alive=True)
+        drift_cache = DriftCache()
+        _make_watcher_snapshot(
+            local_repo,
+            depth=0,
+            written_at_offset=WATCHER_STATE_STALE_SECONDS + 5.0,
+        )
+
+        with patch.object(
+            drift_cache, 'get_or_probe', return_value=alive_report
+        ):
+            result = handle_list_repos(
+                resolver=resolver,
+                drift_cache=drift_cache,
+                local_slug='local-repo',
+            )
+
+        assert 'Watcher: alive (stale-state)' in result
+
+    def test_alive_idle_when_depth_zero(self, two_repo_setup: tuple) -> None:
+        """'Watcher: alive (idle)' when fresh snapshot with depth=0."""
+        _, local_repo, _, resolver, _ = two_repo_setup
+        alive_report = _make_drift_report(watcher_alive=True)
+        drift_cache = DriftCache()
+        _make_watcher_snapshot(local_repo, depth=0)
+
+        with patch.object(
+            drift_cache, 'get_or_probe', return_value=alive_report
+        ):
+            result = handle_list_repos(
+                resolver=resolver,
+                drift_cache=drift_cache,
+                local_slug='local-repo',
+            )
+
+        assert 'Watcher: alive (idle)' in result
+
+    def test_alive_queue_with_eta_and_catching_up(
+        self, two_repo_setup: tuple
+    ) -> None:
+        """'queue=42, eta=8s, catching-up' in output for deep queue with throughput."""
+        _, local_repo, _, resolver, _ = two_repo_setup
+        alive_report = _make_drift_report(watcher_alive=True)
+        drift_cache = DriftCache()
+        _make_watcher_snapshot(
+            local_repo, depth=42, recent_throughput_fps=5.25, catching_up=True
+        )
+
+        with patch.object(
+            drift_cache, 'get_or_probe', return_value=alive_report
+        ):
+            result = handle_list_repos(
+                resolver=resolver,
+                drift_cache=drift_cache,
+                local_slug='local-repo',
+            )
+
+        assert 'queue=42' in result
+        assert 'eta=8s' in result
+        assert 'catching-up' in result
+
+    def test_alive_queue_falling_behind(self, two_repo_setup: tuple) -> None:
+        """'queue=200, falling-behind' in output when throughput=None, catching_up=False."""
+        _, local_repo, _, resolver, _ = two_repo_setup
+        alive_report = _make_drift_report(watcher_alive=True)
+        drift_cache = DriftCache()
+        _make_watcher_snapshot(
+            local_repo,
+            depth=200,
+            recent_throughput_fps=None,
+            catching_up=False,
+        )
+
+        with patch.object(
+            drift_cache, 'get_or_probe', return_value=alive_report
+        ):
+            result = handle_list_repos(
+                resolver=resolver,
+                drift_cache=drift_cache,
+                local_slug='local-repo',
+            )
+
+        assert 'queue=200' in result
+        assert 'falling-behind' in result

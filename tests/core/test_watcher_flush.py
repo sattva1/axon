@@ -11,10 +11,16 @@ import pytest
 from watchfiles import Change
 
 from axon.core.ingestion.watcher_flush import (
+    _ARRIVAL_WINDOW_SECONDS,
+    _MIN_THROUGHPUT_SAMPLES,
     ChangeQueue,
     FlushCoordinator,
     FlushPolicy,
     PendingChange,
+)
+from axon.core.watcher_state import (
+    WATCHER_STATE_SCHEMA_VERSION,
+    watcher_state_path,
 )
 
 # ---------------------------------------------------------------------------
@@ -623,3 +629,382 @@ class TestOnCommitTransitionCallback:
             c for c in update_meta_calls if 'last_incremental_at' in c
         ]
         assert len(incremental_writes) == 1
+
+
+# ---------------------------------------------------------------------------
+# Throughput math
+# ---------------------------------------------------------------------------
+
+
+class TestThroughputMath:
+    """_build_snapshot throughput calculation tests."""
+
+    def test_throughput_equals_total_files_over_total_time(
+        self, tmp_path: Path
+    ) -> None:
+        """recent_throughput_fps = sum(sizes) / sum(elapsed)."""
+        coordinator = _make_coordinator(tmp_path)
+        pairs = [(10.0, 2.0), (20.0, 5.0), (5.0, 1.0)]
+        for pair in pairs:
+            coordinator._recent_flushes.append(pair)
+
+        snapshot = coordinator._build_snapshot()
+
+        total_files = sum(b for b, _ in pairs)
+        total_time = sum(t for _, t in pairs)
+        assert snapshot.recent_throughput_fps == pytest.approx(
+            total_files / total_time
+        )
+
+    def test_below_min_samples_throughput_is_none(
+        self, tmp_path: Path
+    ) -> None:
+        """Fewer than _MIN_THROUGHPUT_SAMPLES flushes yields throughput=None."""
+        coordinator = _make_coordinator(tmp_path)
+        for _ in range(_MIN_THROUGHPUT_SAMPLES - 1):
+            coordinator._recent_flushes.append((5.0, 1.0))
+
+        snapshot = coordinator._build_snapshot()
+
+        assert snapshot.recent_throughput_fps is None
+
+    def test_exactly_min_samples_yields_throughput(
+        self, tmp_path: Path
+    ) -> None:
+        """Exactly _MIN_THROUGHPUT_SAMPLES flushes yields a non-None throughput."""
+        coordinator = _make_coordinator(tmp_path)
+        for _ in range(_MIN_THROUGHPUT_SAMPLES):
+            coordinator._recent_flushes.append((4.0, 2.0))
+
+        snapshot = coordinator._build_snapshot()
+
+        assert snapshot.recent_throughput_fps is not None
+
+
+# ---------------------------------------------------------------------------
+# Arrival rate
+# ---------------------------------------------------------------------------
+
+
+class TestArrivalRate:
+    """note_push and _build_snapshot arrival-rate tests."""
+
+    def test_arrival_rate_approximates_count_over_window(
+        self, tmp_path: Path
+    ) -> None:
+        """recent_arrival_fps > 0 for pushes within the window."""
+        coordinator = _make_coordinator(tmp_path)
+        now = time.monotonic()
+        for i in range(5):
+            coordinator.note_push(now - 10.0 + i * 2.0)
+
+        snapshot = coordinator._build_snapshot()
+
+        assert snapshot.recent_arrival_fps is not None
+        assert snapshot.recent_arrival_fps > 0.0
+
+    def test_pushes_outside_window_are_trimmed(self, tmp_path: Path) -> None:
+        """Timestamps older than the arrival window are removed by _trim_push_times."""
+        coordinator = _make_coordinator(tmp_path)
+        now = time.monotonic()
+        coordinator._recent_push_times.append(
+            now - _ARRIVAL_WINDOW_SECONDS - 100.0
+        )
+        coordinator._recent_push_times.append(now - 1.0)
+
+        coordinator._trim_push_times(now)
+
+        assert len(coordinator._recent_push_times) == 1
+
+
+# ---------------------------------------------------------------------------
+# Trend transitions
+# ---------------------------------------------------------------------------
+
+
+class TestTrendTransitions:
+    """_build_snapshot trend string follows implementation rules."""
+
+    def test_both_zero_depth_yields_idle(self, tmp_path: Path) -> None:
+        """depth=0 on both current and previous tick -> 'idle'."""
+        coordinator = _make_coordinator(tmp_path)
+        coordinator._prev_pre_tick_depth = 0
+        snapshot = coordinator._build_snapshot()
+        assert snapshot.trend == 'idle'
+
+    def test_depth_increase_beyond_jitter_yields_growing(
+        self, tmp_path: Path
+    ) -> None:
+        """Large depth increase compared to previous tick yields 'growing'."""
+        coordinator = _make_coordinator(tmp_path)
+        coordinator._prev_pre_tick_depth = 0
+        for i in range(10):
+            coordinator._queue.push(Change.modified, Path(f'/repo/f{i}.py'))
+
+        snapshot = coordinator._build_snapshot()
+        assert snapshot.trend == 'growing'
+
+    def test_depth_decrease_beyond_jitter_yields_shrinking(
+        self, tmp_path: Path
+    ) -> None:
+        """Large depth decrease from previous tick yields 'shrinking'."""
+        coordinator = _make_coordinator(tmp_path)
+        coordinator._prev_pre_tick_depth = 20
+
+        snapshot = coordinator._build_snapshot()
+        assert snapshot.trend == 'shrinking'
+
+    def test_small_delta_yields_stable(self, tmp_path: Path) -> None:
+        """Delta within the jitter band yields 'stable' (when not both zero)."""
+        coordinator = _make_coordinator(tmp_path)
+        coordinator._prev_pre_tick_depth = 5
+        for i in range(5):
+            coordinator._queue.push(Change.modified, Path(f'/repo/f{i}.py'))
+
+        snapshot = coordinator._build_snapshot()
+        assert snapshot.trend == 'stable'
+
+    def test_prev_depth_updated_after_build_snapshot(
+        self, tmp_path: Path
+    ) -> None:
+        """_prev_pre_tick_depth is updated to current depth after each call."""
+        coordinator = _make_coordinator(tmp_path)
+        for i in range(5):
+            coordinator._queue.push(Change.modified, Path(f'/repo/f{i}.py'))
+
+        coordinator._build_snapshot()
+        assert coordinator._prev_pre_tick_depth == 5
+
+
+# ---------------------------------------------------------------------------
+# _build_snapshot invariants
+# ---------------------------------------------------------------------------
+
+
+class TestBuildSnapshotInvariants:
+    """_build_snapshot structural correctness tests."""
+
+    def test_depth_matches_queue_length(self, tmp_path: Path) -> None:
+        """Snapshot depth equals len(queue) at snapshot time."""
+        coordinator = _make_coordinator(tmp_path)
+        for i in range(7):
+            coordinator._queue.push(Change.modified, Path(f'/repo/f{i}.py'))
+
+        snapshot = coordinator._build_snapshot()
+
+        assert snapshot.depth == 7
+
+    def test_oldest_age_is_none_when_empty(self, tmp_path: Path) -> None:
+        """oldest_age_s is None when the queue is empty."""
+        coordinator = _make_coordinator(tmp_path)
+        snapshot = coordinator._build_snapshot()
+        assert snapshot.oldest_age_s is None
+
+    def test_oldest_age_is_nonnegative_when_populated(
+        self, tmp_path: Path
+    ) -> None:
+        """oldest_age_s is >= 0 when the queue has at least one item."""
+        coordinator = _make_coordinator(tmp_path)
+        coordinator._queue.push(Change.modified, Path('/repo/src/a.py'))
+        snapshot = coordinator._build_snapshot()
+        assert snapshot.oldest_age_s is not None
+        assert snapshot.oldest_age_s >= 0.0
+
+    def test_schema_version_is_module_constant(self, tmp_path: Path) -> None:
+        """schema_version equals WATCHER_STATE_SCHEMA_VERSION."""
+        coordinator = _make_coordinator(tmp_path)
+        snapshot = coordinator._build_snapshot()
+        assert snapshot.schema_version == WATCHER_STATE_SCHEMA_VERSION
+
+
+# ---------------------------------------------------------------------------
+# catching_up flag
+# ---------------------------------------------------------------------------
+
+
+class TestCatchingUp:
+    """catching_up field logic tests."""
+
+    def test_throughput_greater_than_arrival_is_catching_up(
+        self, tmp_path: Path
+    ) -> None:
+        """throughput > arrival -> catching_up=True."""
+        coordinator = _make_coordinator(tmp_path)
+        for _ in range(_MIN_THROUGHPUT_SAMPLES):
+            coordinator._recent_flushes.append((100.0, 1.0))
+        now = time.monotonic()
+        coordinator._recent_push_times.append(now - 5.0)
+        coordinator._recent_push_times.append(now - 1.0)
+
+        snapshot = coordinator._build_snapshot()
+
+        assert snapshot.catching_up is True
+
+    def test_throughput_less_than_arrival_is_falling_behind(
+        self, tmp_path: Path
+    ) -> None:
+        """throughput < arrival -> catching_up=False."""
+        coordinator = _make_coordinator(tmp_path)
+        for _ in range(_MIN_THROUGHPUT_SAMPLES):
+            coordinator._recent_flushes.append((1.0, 100.0))
+        now = time.monotonic()
+        for i in range(20):
+            coordinator._recent_push_times.append(now - i * 0.1)
+
+        snapshot = coordinator._build_snapshot()
+
+        assert snapshot.catching_up is False
+
+    def test_missing_throughput_gives_none(self, tmp_path: Path) -> None:
+        """No throughput samples -> catching_up=None."""
+        coordinator = _make_coordinator(tmp_path)
+        now = time.monotonic()
+        coordinator._recent_push_times.append(now - 1.0)
+
+        snapshot = coordinator._build_snapshot()
+
+        assert snapshot.catching_up is None
+
+    def test_missing_arrival_gives_none(self, tmp_path: Path) -> None:
+        """No arrival data -> catching_up=None."""
+        coordinator = _make_coordinator(tmp_path)
+        for _ in range(_MIN_THROUGHPUT_SAMPLES):
+            coordinator._recent_flushes.append((10.0, 1.0))
+
+        snapshot = coordinator._build_snapshot()
+
+        assert snapshot.catching_up is None
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle: watcher_state.json cleanup
+# ---------------------------------------------------------------------------
+
+
+class TestLifecycle:
+    """run_until_stopped cleanup tests."""
+
+    async def test_state_file_removed_after_graceful_stop(
+        self, tmp_path: Path
+    ) -> None:
+        """watcher_state.json does not exist after run_until_stopped returns."""
+        policy = FlushPolicy(
+            interval_seconds=999.0,
+            max_queue_size=999,
+            quiet_period_seconds=0.01,
+        )
+        coordinator = _make_coordinator(tmp_path, policy)
+        stop_event = asyncio.Event()
+
+        async def _stopper() -> None:
+            await asyncio.sleep(0.05)
+            stop_event.set()
+
+        await asyncio.gather(
+            coordinator.run_until_stopped(stop_event), _stopper()
+        )
+
+        assert not watcher_state_path(tmp_path).exists()
+
+    async def test_state_file_removed_after_cancelled_error(
+        self, tmp_path: Path
+    ) -> None:
+        """watcher_state.json is cleaned up even when a CancelledError propagates."""
+        policy = FlushPolicy(
+            interval_seconds=999.0,
+            max_queue_size=999,
+            quiet_period_seconds=0.01,
+        )
+        coordinator = _make_coordinator(tmp_path, policy)
+        stop_event = asyncio.Event()
+
+        task = asyncio.ensure_future(coordinator.run_until_stopped(stop_event))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert not watcher_state_path(tmp_path).exists()
+
+
+# ---------------------------------------------------------------------------
+# _flush_batch_blocking returns (count, elapsed)
+# ---------------------------------------------------------------------------
+
+
+class TestFlushBatchBlockingSignature:
+    """_flush_batch_blocking returns a 2-tuple of (int, float)."""
+
+    def test_returns_tuple_with_elapsed_positive(self, tmp_path: Path) -> None:
+        """Smoke: mocked backend returns a 2-tuple; elapsed > 0."""
+        coordinator = _make_coordinator(tmp_path)
+        batch = [
+            PendingChange(
+                abs_path=Path('/repo/src/x.py'),
+                change_type=Change.modified,
+                queued_at_monotonic=time.monotonic(),
+            )
+        ]
+        with (
+            patch(
+                'axon.core.ingestion.watcher_flush.KuzuBackend'
+            ) as mock_backend_cls,
+            patch(
+                'axon.core.ingestion.watcher_flush.reindex_files'
+            ) as mock_ri,
+            patch(
+                'axon.core.ingestion.watcher_flush.run_incremental_global_phases'
+            ),
+            patch('axon.core.ingestion.watcher_flush.update_meta'),
+            patch(
+                'axon.core.ingestion.watcher_flush.get_head_sha',
+                return_value=None,
+            ),
+        ):
+            mock_ri.return_value = (1, {'src/x.py'})
+            mock_backend_cls.return_value.get_file_index.return_value = {}
+
+            result = coordinator._flush_batch_blocking(batch)
+
+        count, elapsed = result
+        assert isinstance(count, int)
+        assert elapsed > 0.0
+
+
+# ---------------------------------------------------------------------------
+# set_on_push wiring
+# ---------------------------------------------------------------------------
+
+
+class TestSetOnPushWiring:
+    """set_on_push callback is called with monotonic timestamp on push."""
+
+    def test_hook_called_with_monotonic_time(self) -> None:
+        """Pushing to a queue with a hook set calls the hook with a float."""
+        received: list[float] = []
+        queue = ChangeQueue()
+        queue.set_on_push(received.append)
+
+        before = time.monotonic()
+        queue.push(Change.modified, Path('/repo/src/a.py'))
+        after = time.monotonic()
+
+        assert len(received) == 1
+        assert before <= received[0] <= after
+
+    def test_hook_called_on_every_push(self) -> None:
+        """Hook is called once per push, regardless of coalescing."""
+        calls: list[float] = []
+        queue = ChangeQueue()
+        queue.set_on_push(calls.append)
+        path = Path('/repo/src/a.py')
+
+        queue.push(Change.modified, path)
+        queue.push(Change.deleted, path)
+
+        assert len(calls) == 2
+
+    def test_no_hook_push_does_not_error(self) -> None:
+        """Queue with no hook set does not raise on push."""
+        queue = ChangeQueue()
+        queue.push(Change.modified, Path('/repo/src/a.py'))

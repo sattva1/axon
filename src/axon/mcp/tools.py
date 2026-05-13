@@ -91,6 +91,70 @@ _LOCAL_MATCHES_TOP_K = 5
 _MAX_FOREIGN_COUNT_REPOS = 5
 
 
+def _format_eta(eta_s: float) -> str:
+    """Compact ETA string for queue drain time.
+
+    ETA is computed as ``depth / recent_throughput_fps``. Throughput is a
+    rolling average over recent flushes and includes coupling-analysis and
+    backend open/close overhead, so the ETA is a rough lower bound for
+    drain time. Useful for "minutes vs. seconds", not precise scheduling.
+
+    Args:
+        eta_s: Estimated seconds until queue is drained.
+
+    Returns:
+        Human-readable ETA string.
+    """
+    if eta_s < 1:
+        return 'eta<1s'
+    if eta_s < 60:
+        return f'eta={int(eta_s)}s'
+    if eta_s < 600:
+        return f'eta={int(eta_s // 60)}m{int(eta_s % 60):02d}s'
+    return 'eta>10m'
+
+
+def _format_watcher_status(repo_path: Path, alive: bool) -> str:
+    """Render the per-repo watcher field for list_repos.
+
+    Always returns a string; never raises. If watcher_state.json is missing,
+    malformed, or stale, falls back to the alive/dead signal alone.
+
+    Args:
+        repo_path: Root of the repository.
+        alive: Whether the watcher process is alive per the drift cache.
+
+    Returns:
+        Human-readable watcher status string.
+    """
+    if not alive:
+        return 'dead'
+
+    # Local import to keep watcher_state out of the MCP startup import path.
+    from axon.core.watcher_state import (  # noqa: PLC0415
+        is_snapshot_stale,
+        load_watcher_state,
+    )
+
+    snapshot = load_watcher_state(repo_path)
+    if snapshot is None:
+        return 'alive (no-state)'
+    if is_snapshot_stale(snapshot):
+        return 'alive (stale-state)'
+    if snapshot.depth == 0:
+        return 'alive (idle)'
+
+    parts = [f'queue={snapshot.depth}']
+    tput = snapshot.recent_throughput_fps
+    if tput is not None and tput > 0:
+        parts.append(_format_eta(snapshot.depth / tput))
+    if snapshot.catching_up is True:
+        parts.append('catching-up')
+    elif snapshot.catching_up is False:
+        parts.append('falling-behind')
+    return f'alive ({", ".join(parts)})'
+
+
 def handle_list_repos(
     *,
     resolver: RepoResolver,
@@ -142,7 +206,7 @@ def handle_list_repos(
         try:
             report = drift_cache.get_or_probe(entry.path)
             freshness = str(report.level)
-            watcher = 'alive' if report.watcher_alive else 'dead'
+            watcher = _format_watcher_status(entry.path, report.watcher_alive)
         except Exception:
             freshness = 'unknown'
             watcher = 'unknown'

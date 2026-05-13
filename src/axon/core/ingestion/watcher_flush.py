@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,11 +28,22 @@ from axon.core.ingestion.reindex import (
 from axon.core.meta import now_iso, update_meta
 from axon.core.repos import _FLUSH_OPEN_RETRIES, _FLUSH_OPEN_RETRY_DELAY
 from axon.core.storage.kuzu_backend import KuzuBackend
+from axon.core.watcher_state import (
+    WATCHER_STATE_SCHEMA_VERSION,
+    WatcherStateSnapshot,
+    clear_watcher_state,
+    write_watcher_state,
+)
 
 logger = logging.getLogger(__name__)
 
 # Fairness bound: starvation trigger. SSOT is here (review N3).
 MAX_DIRTY_AGE: Final[float] = 60.0
+
+_THROUGHPUT_WINDOW: Final[int] = 10  # last N flushes contribute
+_MIN_THROUGHPUT_SAMPLES: Final[int] = 2  # below this, ETA is None
+_ARRIVAL_WINDOW_SECONDS: Final[float] = 30.0
+_TREND_JITTER: Final[int] = 2  # |delta| <= this -> "stable"
 
 
 @dataclass(frozen=True)
@@ -73,6 +85,19 @@ class ChangeQueue:
         self._items: dict[Path, PendingChange] = {}
         self._first_added_at: float | None = None
         self._last_push_at: float | None = None
+        self._on_push: Callable[[float], None] | None = None
+
+    def set_on_push(self, callback: Callable[[float], None]) -> None:
+        """Register a callback invoked on every push with the monotonic time.
+
+        Keeps __init__ signature unchanged for back-compat with existing call
+        sites. Called by watch_repo after constructing both queue and
+        coordinator.
+
+        Args:
+            callback: Callable receiving the monotonic timestamp of the push.
+        """
+        self._on_push = callback
 
     def push(self, change: Change, path: Path) -> None:
         """Add or overwrite the event for *path* (last event wins).
@@ -91,6 +116,8 @@ class ChangeQueue:
             queued_at_monotonic=now,
         )
         self._last_push_at = now
+        if self._on_push is not None:
+            self._on_push(now)
 
     def push_if_absent(self, change: PendingChange) -> bool:
         """Add *change* only when no event for that path is already queued.
@@ -111,6 +138,8 @@ class ChangeQueue:
         self._items[change.abs_path] = change
         if self._last_push_at is None:
             self._last_push_at = now
+        if self._on_push is not None:
+            self._on_push(now)
         return True
 
     def __len__(self) -> int:
@@ -192,6 +221,14 @@ class FlushCoordinator:
         self._last_flush_at: float = 0.0
         self._last_known_commit: str | None = get_head_sha(repo_path)
         self._on_commit_transition = on_commit_transition
+        # Throughput/arrival tracking - all mutations on the event loop only.
+        self._recent_flushes: deque[tuple[float, float]] = deque(
+            maxlen=_THROUGHPUT_WINDOW
+        )  # (batch_size, elapsed_s)
+        self._recent_push_times: deque[float] = deque()  # monotonic timestamps
+        self._prev_pre_tick_depth: int = 0
+        self._last_flush_wall_at: float | None = None
+        self._last_push_wall_at: float | None = None
 
     async def run_until_stopped(self, stop_event: asyncio.Event) -> None:
         """Poll for trigger conditions until stop_event is set.
@@ -200,10 +237,125 @@ class FlushCoordinator:
             stop_event: Setting this event causes the coordinator to exit.
         """
         logger.info('Flush coordinator started for %s', self._repo_path)
-        while not stop_event.is_set():
-            await asyncio.sleep(self._policy.quiet_period_seconds)
-            await self._maybe_flush()
-        logger.info('Flush coordinator stopped.')
+        try:
+            while not stop_event.is_set():
+                await asyncio.sleep(self._policy.quiet_period_seconds)
+                await self._maybe_flush()
+                # Write snapshot after any flush so depth/throughput reflect
+                # this tick. Runs even when queue is empty (alive idle branch).
+                self._write_snapshot()
+        finally:
+            clear_watcher_state(self._repo_path)
+            logger.info('Flush coordinator stopped.')
+
+    def note_push(self, now_monotonic: float) -> None:
+        """Record a push event for arrival-rate tracking.
+
+        Called on the event loop by ChangeQueue via the on_push hook.
+
+        Args:
+            now_monotonic: Monotonic timestamp of the push event.
+        """
+        self._recent_push_times.append(now_monotonic)
+        self._last_push_wall_at = time.time()
+        self._trim_push_times(now_monotonic)
+
+    def _trim_push_times(self, now_monotonic: float) -> None:
+        """Remove push timestamps older than the arrival window.
+
+        Args:
+            now_monotonic: Current monotonic clock value.
+        """
+        cutoff = now_monotonic - _ARRIVAL_WINDOW_SECONDS
+        while self._recent_push_times and self._recent_push_times[0] < cutoff:
+            self._recent_push_times.popleft()
+
+    def _build_snapshot(self) -> WatcherStateSnapshot:
+        """Construct a snapshot from current coordinator and queue state.
+
+        MUST be called on the asyncio event loop, never from a worker thread.
+
+        Returns:
+            A fully populated WatcherStateSnapshot.
+        """
+        now_mono = time.monotonic()
+        now_wall = time.time()
+
+        depth = len(self._queue)
+        oldest_age = self._queue.first_added_age_seconds(now_mono)
+
+        # Throughput
+        if len(self._recent_flushes) >= _MIN_THROUGHPUT_SAMPLES:
+            total_files = sum(b for b, _ in self._recent_flushes)
+            total_time = sum(t for _, t in self._recent_flushes)
+            throughput: float | None = (
+                (total_files / total_time) if total_time > 0 else None
+            )
+        else:
+            throughput = None
+
+        # Arrival
+        self._trim_push_times(now_mono)
+        arrival_count = len(self._recent_push_times)
+        if arrival_count == 0:
+            arrival: float | None = None
+        else:
+            window = min(
+                _ARRIVAL_WINDOW_SECONDS, now_mono - self._recent_push_times[0]
+            )
+            arrival = (arrival_count / window) if window > 0 else None
+
+        # Trend (pre-tick depth N vs. pre-tick depth N-1)
+        delta = depth - self._prev_pre_tick_depth
+        if depth == 0 and self._prev_pre_tick_depth == 0:
+            trend = 'idle'
+        elif abs(delta) <= _TREND_JITTER:
+            trend = 'stable'
+        elif delta > 0:
+            trend = 'growing'
+        else:
+            trend = 'shrinking'
+        self._prev_pre_tick_depth = depth
+
+        # Catching up?
+        catching_up: bool | None
+        if throughput is None or arrival is None:
+            catching_up = None
+        elif throughput == 0 and arrival == 0:
+            catching_up = None
+        else:
+            catching_up = throughput >= arrival
+
+        seconds_since_last_flush: float | None = (
+            None
+            if self._last_flush_wall_at is None
+            else max(0.0, now_wall - self._last_flush_wall_at)
+        )
+        seconds_since_last_push: float | None = (
+            None
+            if self._last_push_wall_at is None
+            else max(0.0, now_wall - self._last_push_wall_at)
+        )
+
+        return WatcherStateSnapshot(
+            schema_version=WATCHER_STATE_SCHEMA_VERSION,
+            written_at=now_wall,
+            depth=depth,
+            oldest_age_s=oldest_age,
+            seconds_since_last_flush=seconds_since_last_flush,
+            seconds_since_last_push=seconds_since_last_push,
+            recent_throughput_fps=throughput,
+            recent_arrival_fps=arrival,
+            trend=trend,
+            catching_up=catching_up,
+        )
+
+    def _write_snapshot(self) -> None:
+        """Build and persist the watcher state snapshot. Swallows all errors."""
+        try:
+            write_watcher_state(self._repo_path, self._build_snapshot())
+        except Exception:
+            logger.warning('Snapshot build failed', exc_info=True)
 
     async def _maybe_flush(self) -> None:
         """Check trigger conditions and flush when any fires.
@@ -241,7 +393,17 @@ class FlushCoordinator:
             if not batch:
                 return
             try:
-                await asyncio.to_thread(self._flush_batch_blocking, batch)
+                result = await asyncio.to_thread(
+                    self._flush_batch_blocking, batch
+                )
+                # Record throughput on the event loop after to_thread returns.
+                count_processed, elapsed = result
+                if count_processed > 0 and elapsed > 0:
+                    self._recent_flushes.append(
+                        (float(count_processed), elapsed)
+                    )
+                self._last_flush_at = time.monotonic()
+                self._last_flush_wall_at = time.time()
             except Exception:
                 logger.warning(
                     'Flush failed (%d events); re-queueing',
@@ -252,7 +414,9 @@ class FlushCoordinator:
                     # Don't overwrite a newer event that arrived during the flush.
                     self._queue.push_if_absent(item)
 
-    def _flush_batch_blocking(self, batch: list[PendingChange]) -> None:
+    def _flush_batch_blocking(
+        self, batch: list[PendingChange]
+    ) -> tuple[int, float]:
         """Open RW, reindex the batch, run global phases, then close.
 
         This is the only place that opens a RW KuzuBackend. It uses the
@@ -261,10 +425,14 @@ class FlushCoordinator:
 
         Args:
             batch: Drained list of pending changes to process.
+
+        Returns:
+            Tuple of (files_reindexed, elapsed_seconds). The coordinator
+            records this into _recent_flushes on the event loop after
+            to_thread returns; this function must not touch coordinator state.
         """
-        changes = [
-            (item.change_type, item.abs_path) for item in batch
-        ]
+        start = time.monotonic()
+        changes = [(item.change_type, item.abs_path) for item in batch]
         backend = KuzuBackend()
         backend.initialize(
             self._db_path,
@@ -280,7 +448,8 @@ class FlushCoordinator:
             )
 
             if not reindexed:
-                return
+                elapsed = time.monotonic() - start
+                return (0, elapsed)
 
             current_commit = get_head_sha(self._repo_path)
             commit_transition = current_commit != self._last_known_commit
@@ -314,10 +483,12 @@ class FlushCoordinator:
             # Single authoritative write of last_incremental_at per flush (Major #1).
             update_meta(self._repo_path, last_incremental_at=now_iso())
 
+            elapsed = time.monotonic() - start
             logger.info(
                 'Flush complete: %d path(s), commit_transition=%s',
                 count,
                 commit_transition,
             )
+            return (len(reindexed), elapsed)
         finally:
             backend.close()

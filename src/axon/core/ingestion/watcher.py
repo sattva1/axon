@@ -138,6 +138,7 @@ async def watch_repo(
         global_lock,
         on_commit_transition,
     )
+    queue.set_on_push(coordinator.note_push)
 
     async with asyncio.TaskGroup() as tg:
         tg.create_task(coordinator.run_until_stopped(_stop))
