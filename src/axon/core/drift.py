@@ -36,7 +36,11 @@ from enum import StrEnum, auto
 from pathlib import Path
 from typing import Any, Iterable
 
-from axon.core.host_meta import is_host_alive_fast, load_host_meta
+from axon.core.host_meta import (
+    _pid_is_alive_from_meta,
+    is_host_alive_fast,
+    load_host_meta,
+)
 from axon.core.meta import IndexedDirEntry, MetaFile, SentinelEntry, load_meta
 
 logger = logging.getLogger(__name__)
@@ -205,7 +209,9 @@ def _probe_tier0(
     """Tier 0: host.json existence + last_incremental_at recency + HEAD match.
 
     Guard ordering (deliberate):
-    1. host-alive check first; on failure return None (fall through).
+    1. host-alive check first (single read via load_host_meta +
+       _pid_is_alive_from_meta to avoid TOCTOU between probes); on failure
+       return None (fall through).
     2. last_incremental_at recency check; on failure return None.
     3. Call _get_head_sha. If None (not a git repo), return FRESH - non-git
        repos with an active watcher have no HEAD to compare and are treated
@@ -219,11 +225,8 @@ def _probe_tier0(
        has caught up to the current HEAD.
     6. If live sha == stored sha, return FRESH.
     """
-    if not is_host_alive_fast(repo_path):
-        return None
-
     host = load_host_meta(repo_path)
-    if host is None:
+    if not _pid_is_alive_from_meta(host):
         return None
 
     incremental_ts = _parse_iso(meta.last_incremental_at)

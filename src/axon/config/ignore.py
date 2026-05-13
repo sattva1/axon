@@ -47,7 +47,9 @@ DEFAULT_IGNORE_PATTERNS: frozenset[str] = frozenset(
 
 # Separate glob patterns (contain wildcards) from literal names at module load
 # so we only compute this once.
-_GLOB_PATTERNS: frozenset[str] = frozenset(p for p in DEFAULT_IGNORE_PATTERNS if "*" in p or "?" in p)
+_GLOB_PATTERNS: frozenset[str] = frozenset(
+    p for p in DEFAULT_IGNORE_PATTERNS if "*" in p or "?" in p
+)
 _LITERAL_PATTERNS: frozenset[str] = DEFAULT_IGNORE_PATTERNS - _GLOB_PATTERNS
 
 def _matches_default_patterns(path: Path) -> bool:
@@ -58,7 +60,8 @@ def _matches_default_patterns(path: Path) -> bool:
         # Match directories like "mypackage.egg-info" by suffix.
         if part.endswith(".egg-info"):
             return True
-        # Also check globs against every component (e.g. *.pyc as a directory — unlikely but consistent)
+        # Also check globs against every component (e.g. *.pyc as a directory — unlikely but
+        # consistent).
         for pattern in _GLOB_PATTERNS:
             if fnmatch.fnmatch(part, pattern):
                 return True
@@ -94,9 +97,31 @@ def _matches_gitignore(path: Path, gitignore_patterns: list[str]) -> bool:
                 return True
         return False
 
+
+def gitignore_match(
+    path: str | Path, gitignore_patterns: list[str] | None
+) -> bool:
+    """Return True when *path* matches a gitignore pattern.
+
+    Unlike :func:`should_ignore`, this does NOT consult
+    :data:`DEFAULT_IGNORE_PATTERNS`. Use it when the caller already runs a
+    separate default-name filter (e.g. ``watchfiles.DefaultFilter``) and
+    needs only the gitignore semantics.
+
+    Args:
+        path: A relative file path to test against gitignore patterns.
+        gitignore_patterns: Gitignore-style patterns from :func:`load_gitignore`.
+
+    Returns:
+        True when the path is matched by at least one gitignore pattern.
+    """
+    if not gitignore_patterns:
+        return False
+    return _matches_gitignore(Path(path), gitignore_patterns)
+
+
 def should_ignore(
-    path: str | Path,
-    gitignore_patterns: list[str] | None = None,
+    path: str | Path, gitignore_patterns: list[str] | None = None
 ) -> bool:
     """Return ``True`` if *path* should be ignored during file discovery.
 

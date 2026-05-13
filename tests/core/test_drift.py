@@ -85,7 +85,9 @@ def _write_host_json(repo_path: Path, last_incremental_at: str) -> None:
     axon_dir = repo_path / '.axon'
     axon_dir.mkdir(parents=True, exist_ok=True)
     (axon_dir / 'host.json').write_text(
-        json.dumps({'last_incremental_at': last_incremental_at}),
+        json.dumps(
+            {'last_incremental_at': last_incremental_at, 'pid': os.getpid()}
+        ),
         encoding='utf-8',
     )
 
